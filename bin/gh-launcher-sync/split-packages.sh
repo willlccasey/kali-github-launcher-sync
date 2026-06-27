@@ -85,8 +85,9 @@ if [[ -d "$PKG/.local/bin" ]]; then
   rsync -a "$PKG/.local/bin/" "$HOME/.local/bin/"
 fi
 if [[ -d "$PKG/icons" ]]; then
-  install -d "$HOME/Pictures"
+  install -d "$HOME/Pictures" "$HOME/.local/share/icons"
   rsync -a "$PKG/icons/" "$HOME/Pictures/"
+  rsync -a "$PKG/icons/" "$HOME/.local/share/icons/"
 fi
 
 # Copy top-level scripts/dirs (network-reset.sh, intercept/, etc.)
@@ -124,15 +125,26 @@ while IFS='|' read -r pkg_id repo desc desktops paths; do
 
   echo "Building $repo ..."
 
+  find_desktop() {
+    local d="$1"
+    for candidate in \
+      "$SRC_REPO/desktop/$d" \
+      "$HOME/Desktop/$d" \
+      "$HOME/.local/share/applications/$d"; do
+      if [[ -f "$candidate" ]]; then
+        echo "$candidate"
+        return 0
+      fi
+    done
+    return 1
+  }
+
   IFS=',' read -ra DESK_ARR <<<"$desktops"
   for d in "${DESK_ARR[@]}"; do
     [[ -z "$d" ]] && continue
-    if [[ -f "$SRC_REPO/desktop/$d" ]]; then
-      cp -a "$SRC_REPO/desktop/$d" "$pkg_dir/desktop/"
-      icon_for_desktop "$SRC_REPO/desktop/$d" "$pkg_dir" >/dev/null || true
-    elif [[ -f "$HOME/Desktop/$d" ]]; then
-      cp -a "$HOME/Desktop/$d" "$pkg_dir/desktop/"
-      icon_for_desktop "$HOME/Desktop/$d" "$pkg_dir" >/dev/null || true
+    if src_desktop="$(find_desktop "$d")"; then
+      cp -a "$src_desktop" "$pkg_dir/desktop/"
+      icon_for_desktop "$src_desktop" "$pkg_dir" >/dev/null || true
     else
       echo "  warn: desktop $d not found" >&2
     fi
@@ -209,7 +221,50 @@ This package is the desktop launcher only. Install [SDRTrunk](https://github.com
 EOF
   fi
 
+  if [[ "$pkg_id" == "portapack-sd-flash" ]]; then
+    cat >>"$pkg_dir/README.md" <<'EOF'
+
+## Note
+
+Includes `flash-sd.sh` only. You need PortaPack Mayhem `sdcard_staging` files on disk — edit paths in `~/portapack-mayhem/flash-sd.sh` after install.
+EOF
+  fi
+
+  if [[ "$pkg_id" == "data-drive-1000gb" ]]; then
+    cat >>"$pkg_dir/README.md" <<'EOF'
+
+## Note
+
+This launcher opens a machine-specific volume path. After install, edit the `.desktop` `Exec=` line to match your data partition mount point or UUID.
+EOF
+  fi
+
+  if [[ "$pkg_id" =~ ^(kismet-nrf-ble|wireshark-nrf-ble|sdrpp|ocr-select-gtk|ocr-select-qt)$ ]]; then
+    cat >>"$pkg_dir/README.md" <<'EOF'
+
+## Note
+
+Desktop launcher only — install the underlying app from Kali packages (`kismet`, `wireshark`, `sdrpp`, `gimagereader-gtk`, `gimagereader-qt6`) if needed.
+EOF
+  fi
+
   echo "  -> $pkg_dir"
 done <"$CONF"
+
+# Remove packages no longer defined in packages.conf
+active_repos=()
+while IFS='|' read -r _ repo _ _; do
+  [[ "$repo" =~ ^#.*$ || -z "$repo" ]] && continue
+  active_repos+=("$repo")
+done <"$CONF"
+for existing in "$OUT"/*; do
+  [[ -d "$existing" ]] || continue
+  base="$(basename "$existing")"
+  keep=false
+  for r in "${active_repos[@]}"; do
+    [[ "$base" == "$r" ]] && keep=true && break
+  done
+  $keep || rm -rf "$existing"
+done
 
 echo "Built $(find "$OUT" -mindepth 1 -maxdepth 1 -type d | wc -l) packages in $OUT"

@@ -1,16 +1,19 @@
 #!/bin/bash
-# Interactive menu: sync custom Kali desktop launchers + scripts to GitHub via gh CLI.
-# Nothing is uploaded until you choose "Sync to GitHub" and confirm.
+# Interactive menu: publish Kali desktop launchers as standalone GitHub repos.
+# Each app gets its own repo; kali-custom-launchers is the index/catalog only.
 
 set -euo pipefail
 
 CONFIG="$HOME/.config/gh-launcher-sync/config"
-COLLECTOR="$HOME/bin/gh-launcher-sync/collect-launchers.sh"
+SPLIT="$HOME/bin/gh-launcher-sync/split-packages.sh"
+PUBLISH="$HOME/bin/gh-launcher-sync/publish-packages.sh"
+PACKAGES_CONF="$HOME/bin/gh-launcher-sync/packages.conf"
 # shellcheck source=/dev/null
 source "$CONFIG"
 
-REPO_FULL="${GH_USER}/${REPO_NAME}"
-STAGING="${STAGING_DIR:-$HOME/.local/share/gh-launcher-sync/staging}"
+INDEX_REPO="${INDEX_REPO:-kali-custom-launchers}"
+REPO_FULL="${GH_USER}/${INDEX_REPO}"
+PACKAGES_DIR="${PACKAGES_OUT:-$HOME/.local/share/gh-launcher-sync/packages}"
 WORK_DIR="$HOME/.local/share/gh-launcher-sync/repo"
 
 RED='\033[0;31m'
@@ -54,11 +57,12 @@ gh_status() {
     echo
     gh api user --jq '"Logged in as: \(.login)\nProfile: \(.html_url)"' 2>/dev/null || true
     echo
-    echo -e "Target repo: ${YELLOW}${REPO_FULL}${NC} (${REPO_VISIBILITY})"
-    if gh repo view "$REPO_FULL" --json name,url,pushedAt 2>/dev/null | jq -r '"Repo exists: \(.name)\nURL: \(.url)\nLast push: \(.pushedAt)"' 2>/dev/null; then
+    echo -e "Index repo: ${YELLOW}${REPO_FULL}${NC} (${REPO_VISIBILITY})"
+    echo -e "Packages:   ${YELLOW}$(grep -cE '^[^#].*\|' "$PACKAGES_CONF" 2>/dev/null || echo 0)${NC} standalone launcher repos"
+    if gh repo view "$REPO_FULL" --json name,url,pushedAt 2>/dev/null | jq -r '"Index exists: \(.name)\nURL: \(.url)\nLast push: \(.pushedAt)"' 2>/dev/null; then
       :
     else
-      echo -e "${YELLOW}Repo not created yet — will be created on first sync.${NC}"
+      echo -e "${YELLOW}Index repo not created yet.${NC}"
     fi
   else
     echo -e "${RED}Not logged in. Use menu option 2 to authenticate.${NC}"
@@ -81,46 +85,62 @@ gh_login() {
   pause
 }
 
-configure_repo() {
-  echo -e "${CYAN}=== Configure Target Repository ===${NC}"
+configure_index() {
+  echo -e "${CYAN}=== Configure Index Repository ===${NC}"
   local new_name new_vis
-  read -r -p "Repository name [${REPO_NAME}]: " new_name
-  new_name="${new_name:-$REPO_NAME}"
+  read -r -p "Index repo name [${INDEX_REPO}]: " new_name
+  new_name="${new_name:-$INDEX_REPO}"
   echo "Visibility: public | private"
   read -r -p "Visibility [${REPO_VISIBILITY}]: " new_vis
   new_vis="${new_vis:-$REPO_VISIBILITY}"
 
-  REPO_NAME="$new_name"
+  INDEX_REPO="$new_name"
   REPO_VISIBILITY="$new_vis"
-  REPO_FULL="${GH_USER}/${REPO_NAME}"
+  REPO_FULL="${GH_USER}/${INDEX_REPO}"
 
-  sed -i "s/^REPO_NAME=.*/REPO_NAME=${REPO_NAME}/" "$CONFIG"
+  if grep -q '^INDEX_REPO=' "$CONFIG" 2>/dev/null; then
+    sed -i "s/^INDEX_REPO=.*/INDEX_REPO=${INDEX_REPO}/" "$CONFIG"
+  else
+    echo "INDEX_REPO=${INDEX_REPO}" >>"$CONFIG"
+  fi
+  sed -i "s/^REPO_NAME=.*/REPO_NAME=${INDEX_REPO}/" "$CONFIG"
   sed -i "s/^REPO_VISIBILITY=.*/REPO_VISIBILITY=${REPO_VISIBILITY}/" "$CONFIG"
 
-  echo -e "${GREEN}Target set to ${REPO_FULL} (${REPO_VISIBILITY})${NC}"
+  echo -e "${GREEN}Index set to ${REPO_FULL} (${REPO_VISIBILITY})${NC}"
   pause
 }
 
-preview_collection() {
-  echo -e "${CYAN}=== Preview Custom Launchers ===${NC}"
-  local count
-  count="$("$COLLECTOR")"
+preview_packages() {
+  echo -e "${CYAN}=== Preview Standalone Packages ===${NC}"
+  echo "Packages defined in: $PACKAGES_CONF"
   echo
-  echo -e "${GREEN}Collected ${count} custom launcher(s) into:${NC}"
-  echo "  $STAGING"
+  while IFS='|' read -r pkg_id repo desc _; do
+    [[ "$pkg_id" =~ ^#.*$ || -z "$pkg_id" ]] && continue
+    printf "  %-28s  %s\n" "$repo" "$desc"
+  done <"$PACKAGES_CONF"
   echo
-  if [[ -f "$STAGING/MANIFEST.txt" ]]; then
-    cat "$STAGING/MANIFEST.txt"
+  if [[ -d "$PACKAGES_DIR" ]]; then
+    echo -e "${GREEN}Built packages in:${NC} $PACKAGES_DIR"
+    find "$PACKAGES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '  %f\n' | sort
+  else
+    echo -e "${YELLOW}No built packages yet — use option 4 to build.${NC}"
   fi
   echo
-  echo "Tree:"
-  find "$STAGING" -type f | sort | sed 's|^|  |'
+  pause
+}
+
+build_packages() {
+  echo -e "${CYAN}=== Build Standalone Packages (local only) ===${NC}"
+  echo "Reads packages.conf and builds one installable folder per launcher."
+  echo "Output: $PACKAGES_DIR"
+  echo
+  "$SPLIT"
   echo
   pause
 }
 
-sync_to_github() {
-  echo -e "${CYAN}=== Sync to GitHub ===${NC}"
+publish_packages() {
+  echo -e "${CYAN}=== Publish Standalone Repos to GitHub ===${NC}"
   if ! gh auth status >/dev/null 2>&1; then
     echo -e "${RED}Not authenticated. Use option 2 first.${NC}"
     pause
@@ -129,82 +149,28 @@ sync_to_github() {
 
   ensure_git_identity
   GH_USER="$(gh api user -q .login 2>/dev/null || echo "$GH_USER")"
-  REPO_FULL="${GH_USER}/${REPO_NAME}"
 
-  echo "This will:"
-  echo "  1. Collect custom launchers + scripts"
-  echo "  2. Create repo ${REPO_FULL} if missing (${REPO_VISIBILITY})"
-  echo "  3. Commit and push to GitHub"
+  echo "This will push each built package to its own GitHub repo, e.g.:"
+  echo "  willlccasey/kali-wifite"
+  echo "  willlccasey/kali-jam-fi"
+  echo "  ..."
   echo
   read -r -p "Type YES to continue: " confirm
   [[ "$confirm" == "YES" ]] || { echo "Cancelled."; pause; return; }
 
-  local count
-  count="$("$COLLECTOR")"
-  echo -e "${GREEN}Staged ${count} launcher(s).${NC}"
-
-  if ! gh repo view "$REPO_FULL" >/dev/null 2>&1; then
-    echo "Creating repository ${REPO_FULL}..."
-    if [[ "$REPO_VISIBILITY" == "public" ]]; then
-      gh repo create "$REPO_FULL" --public --description "Custom Kali Linux desktop launchers and companion scripts (non-native apps)"
-    else
-      gh repo create "$REPO_FULL" --private --description "Custom Kali Linux desktop launchers and companion scripts (non-native apps)"
-    fi
+  if [[ ! -d "$PACKAGES_DIR" ]] || [[ -z "$(find "$PACKAGES_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)" ]]; then
+    echo "Building packages first..."
+    "$SPLIT"
   fi
 
-  rm -rf "$WORK_DIR"
-  gh repo clone "$REPO_FULL" "$WORK_DIR"
-  cd "$WORK_DIR"
-  rsync -a --delete \
-    --exclude='.git' \
-    "$STAGING/" ./
-
-  if [[ ! -f README.md ]]; then
-    cat >README.md <<EOF
-# Kali Custom Launchers
-
-Desktop \`.desktop\` launchers and companion scripts for non-Kali-native apps on this machine.
-
-Collected automatically by \`gh-launcher-sync\` from:
-
-- \`~/Desktop/*.desktop\`
-- \`~/.local/share/applications/*.desktop\`
-- Referenced scripts under \`~/bin\` and \`~/.local/bin\`
-
-## Layout
-
-- \`desktop/\` — launcher files
-- \`bin/\` — scripts and launcher subdirectories
-- \`icons/\` — custom icons referenced by launchers
-- \`meta/\` — reserved for future metadata
-- \`MANIFEST.txt\` — collection log
-
-## Sync
-
-Run **GitHub Launcher Sync** from the desktop, or:
-
-\`\`\`bash
-$HOME/bin/gh-launcher-sync/gh-launcher-sync.sh
-\`\`\`
-
-For authorized use on your own systems.
-EOF
-  fi
-
-  git add -A
-  if git diff --cached --quiet; then
-    echo -e "${YELLOW}No changes to push.${NC}"
-  else
-    git commit -m "Sync custom Kali launchers ($(date -Iseconds), ${count} launchers)"
-    git push -u origin HEAD
-    echo -e "${GREEN}Pushed to https://github.com/${REPO_FULL}${NC}"
-  fi
-
+  "$PUBLISH"
+  echo -e "${GREEN}Published standalone repos. Catalog: https://github.com/${GH_USER}/${INDEX_REPO}${NC}"
   pause
 }
 
-pull_from_github() {
-  echo -e "${CYAN}=== Pull from GitHub ===${NC}"
+clone_index() {
+  echo -e "${CYAN}=== Clone Index / Catalog ===${NC}"
+  REPO_FULL="${GH_USER}/${INDEX_REPO}"
   if ! gh repo view "$REPO_FULL" >/dev/null 2>&1; then
     echo -e "${RED}Repository ${REPO_FULL} does not exist yet.${NC}"
     pause
@@ -213,8 +179,9 @@ pull_from_github() {
 
   rm -rf "$WORK_DIR"
   gh repo clone "$REPO_FULL" "$WORK_DIR"
-  echo -e "${GREEN}Cloned to ${WORK_DIR}${NC}"
-  echo "Restore launchers manually from there, or extend this script later."
+  echo -e "${GREEN}Cloned index to ${WORK_DIR}${NC}"
+  echo "See APPS.md for per-app clone URLs. Install one app with:"
+  echo "  gh repo clone willlccasey/kali-wifite && cd kali-wifite && ./install.sh"
   pause
 }
 
@@ -225,24 +192,26 @@ main_menu() {
     echo -e "${CYAN}║     GitHub Launcher Sync (gh CLI)        ║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════════╝${NC}"
     echo
-    echo "  Account: ${GH_USER}    Repo: ${REPO_NAME} (${REPO_VISIBILITY})"
+    echo "  Account: ${GH_USER}    Index: ${INDEX_REPO} (${REPO_VISIBILITY})"
     echo
     echo "  1) Check gh / GitHub status"
     echo "  2) Login / re-authenticate gh"
-    echo "  3) Configure target repository"
-    echo "  4) Preview launchers (collect only, no upload)"
-    echo "  5) Sync to GitHub (collect + commit + push)"
-    echo "  6) Pull / clone from GitHub"
+    echo "  3) Configure index repository"
+    echo "  4) Preview packages (list only, no upload)"
+    echo "  5) Build packages locally (split-packages.sh)"
+    echo "  6) Publish to GitHub (one repo per launcher)"
+    echo "  7) Clone index / catalog (APPS.md)"
     echo "  0) Exit"
     echo
     read -r -p "Choice: " choice
     case "$choice" in
       1) gh_status ;;
       2) gh_login ;;
-      3) configure_repo ;;
-      4) preview_collection ;;
-      5) sync_to_github ;;
-      6) pull_from_github ;;
+      3) configure_index ;;
+      4) preview_packages ;;
+      5) build_packages ;;
+      6) publish_packages ;;
+      7) clone_index ;;
       0|q|Q) exit 0 ;;
       *) echo "Invalid choice"; sleep 1 ;;
     esac
